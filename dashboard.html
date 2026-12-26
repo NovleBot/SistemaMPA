@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Monitor 7kW Machine - ISO 20816/10816</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            background: #0f172a;
+            color: #f1f5f9;
+            margin: 0;
+            padding: 15px
+        }
+
+        header {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            background: #1e293b;
+            padding: 12px 16px;
+            border-radius: 8px;
+            margin-bottom: 15px;
+            border-left: 4px solid #38bdf8
+        }
+
+        .controls button,
+        .controls a {
+            padding: 8px 12px;
+            border: none;
+            border-radius: 5px;
+            font-weight: bold;
+            cursor: pointer;
+            text-decoration: none;
+            color: #fff;
+            margin: 4px;
+            font-size: .85em;
+            display: inline-block
+        }
+
+        .btn-on {
+            background: #16a34a
+        }
+
+        .btn-off {
+            background: #dc2626
+        }
+
+        .btn-rep {
+            background: #0284c7
+        }
+
+        .btn-csv {
+            background: #7c3aed
+        }
+
+        .alerta {
+            background: #7f1d1d;
+            border: 1px solid #ef4444;
+            color: #fecaca;
+            padding: 10px;
+            border-radius: 6px;
+            margin-bottom: 15px;
+            display: none;
+            font-weight: bold
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 10px;
+            margin-bottom: 15px
+        }
+
+        .kpi,
+        .card {
+            background: #1e293b;
+            padding: 12px;
+            border-radius: 8px;
+            text-align: center
+        }
+
+        .kpi h4 {
+            margin: 0 0 6px;
+            color: #94a3b8;
+            font-size: .8em
+        }
+
+        .val {
+            font-size: 1.4em;
+            font-weight: bold;
+            color: #38bdf8
+        }
+
+        .iso {
+            background: #1e293b;
+            padding: 12px 16px;
+            border-radius: 8px;
+            margin-bottom: 15px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center
+        }
+
+        .badge {
+            padding: 5px 12px;
+            border-radius: 15px;
+            font-weight: bold
+        }
+
+        .zA {
+            background: #16a34a
+        }
+
+        .zB {
+            background: #ca8a04
+        }
+
+        .zC {
+            background: #ea580c
+        }
+
+        .zD {
+            background: #dc2626
+        }
+
+        .charts {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 15px
+        }
+
+        canvas {
+            width: 100%;
+            height: 170px;
+            background: #0b1120;
+            border-radius: 5px
+        }
+    </style>
+</head>
+
+<body>
+    <header>
+        <div>
+            <h3 style="margin:0">Máquina Rotatoria 7 kW</h3><small style="color:#94a3b8">ISO 20816-3 (Grupo 4)</small>
+        </div>
+        <div class="controls">
+            <button id="btnT" class="btn-on" onclick="tog()">Medición: ACTIVA</button>
+            <a href="/reporte" target="_blank" class="btn-rep">Reporte ISO</a>
+            <a href="/csv" class="btn-csv">Descargar CSV</a>
+        </div>
+    </header>
+    <div id="aBox" class="alerta"></div>
+    <div class="iso">
+        <div><strong>ISO 20816:</strong> <span id="iDesc">Cargando...</span><br><small>V_RMS: <b id="vRms">0</b>
+                mm/s</small></div>
+        <span id="iBadge" class="badge zA">ZONA A</span>
+    </div>
+    <div class="grid">
+        <div class="kpi">
+            <h4>Temperatura</h4>
+            <div class="val" id="kT">-- °C</div>
+        </div>
+        <div class="kpi">
+            <h4>Ruido</h4>
+            <div class="val" id="kR">-- dB</div>
+        </div>
+        <div class="kpi">
+            <h4>Velocidad</h4>
+            <div class="val" id="kV">-- RPM</div>
+        </div>
+        <div class="kpi">
+            <h4>Autonomía</h4>
+            <div class="val" id="kA">-- %</div><small id="kH">0 h</small>
+        </div>
+        <div class="kpi">
+            <h4>Corriente</h4>
+            <div class="val" id="kC">-- A</div>
+        </div>
+        <div class="kpi">
+            <h4>Voltaje</h4>
+            <div class="val" id="kVo">-- V</div>
+        </div>
+    </div>
+    <div class="charts">
+        <div class="card">
+            <h4>Aceleración X(Rojo) Y(Verde) Z(Azul) [g]</h4><canvas id="cA" width="320" height="170"></canvas>
+        </div>
+        <div class="card">
+            <h4>Temperatura [°C]</h4><canvas id="cT" width="320" height="170"></canvas>
+        </div>
+        <div class="card">
+            <h4>Ruido [dB]</h4><canvas id="cR" width="320" height="170"></canvas>
+        </div>
+    </div>
+    <script>
+        const M = 35; let h = { ax: [], ay: [], az: [], t: [], r: [] };
+        function add(a, v) { a.push(v); if (a.length > M) a.shift() }
+        function draw(id, ds, mn, mx) {
+            const c = document.getElementById(id), x = c.getContext('2d');
+            x.clearRect(0, 0, c.width, c.height);
+            ds.forEach(d => {
+                if (d.d.length < 2) return; x.strokeStyle = d.c; x.lineWidth = 2; x.beginPath();
+                d.d.forEach((v, i) => {
+                    let px = (i / (M - 1)) * c.width, n = Math.max(0, Math.min(1, (v - mn) / (mx - mn))), py = c.height - n * c.height;
+                    i === 0 ? x.moveTo(px, py) : x.lineTo(px, py);
+                }); x.stroke();
+            });
+        }
+        async function tog() { const r = await fetch('/toggle'), d = await r.json(); updBtn(d.activo) }
+        function updBtn(a) { const b = document.getElementById('btnT'); b.textContent = a ? 'Medición: ACTIVA' : 'Medición: PAUSADA'; b.className = a ? 'btn-on' : 'btn-off' }
+        async function loop() {
+            try {
+                const r = await fetch('/data'), d = await r.json(); updBtn(d.activo);
+                document.getElementById('kT').textContent = d.temp + ' °C';
+                document.getElementById('kR').textContent = d.ruido + ' dB';
+                document.getElementById('kV').textContent = d.rpm + ' RPM';
+                document.getElementById('kA').textContent = d.autonomia_est + ' %';
+                document.getElementById('kH').textContent = d.horas_trabajo + ' h';
+                document.getElementById('kC').textContent = d.corriente + ' A';
+                document.getElementById('kVo').textContent = d.voltaje + ' V';
+                document.getElementById('vRms').textContent = d.v_rms;
+                document.getElementById('iDesc').textContent = d.condicion_iso;
+                const bg = document.getElementById('iBadge'); bg.textContent = 'ZONA ' + d.zona_iso; bg.className = 'badge z' + d.zona_iso;
+                const ab = document.getElementById('aBox');
+                if (d.alertas.length) { ab.style.display = 'block'; ab.textContent = '⚠️ ALERTA: ' + d.alertas.join(' | ') } else { ab.style.display = 'none' }
+                if (d.activo) {
+                    add(h.ax, d.ax); add(h.ay, d.ay); add(h.az, d.az); add(h.t, d.temp); add(h.r, d.ruido);
+                    draw('cA', [{ d: h.ax, c: '#ef4444' }, { d: h.ay, c: '#22c55e' }, { d: h.az, c: '#38bdf8' }], -2, 2);
+                    draw('cT', [{ d: h.t, c: '#f59e0b' }], 0, 100);
+                    draw('cR', [{ d: h.r, c: '#a855f7' }], 30, 130);
+                }
+            } catch (e) { }
+        }
+        setInterval(loop, 1200); loop();
+    </script>
+</body>
+
+</html>

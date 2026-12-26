@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Acceso - Sistema 7kW</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #0f172a;
+            color: #f8fafc;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0
+        }
+
+        .card {
+            background: #1e293b;
+            padding: 25px;
+            border-radius: 10px;
+            width: 300px
+        }
+
+        h2 {
+            text-align: center;
+            color: #38bdf8;
+            margin-top: 0
+        }
+
+        input {
+            width: 100%;
+            padding: 10px;
+            margin: 8px 0;
+            border-radius: 5px;
+            border: 1px solid #334155;
+            background: #0f172a;
+            color: #fff;
+            box-sizing: border-box
+        }
+
+        button {
+            width: 100%;
+            padding: 10px;
+            background: #0284c7;
+            color: #fff;
+            border: none;
+            border-radius: 5px;
+            font-weight: bold;
+            cursor: pointer
+        }
+
+        .err {
+            color: #f87171;
+            text-align: center;
+            font-size: .9em
+        }
+    </style>
+</head>
+
+<body>
+    <div class="card">
+        <h2>Sistema IIoT 7kW</h2>
+        <form method="POST" action="/login">
+            <input type="text" name="user" placeholder="Usuario" required>
+            <input type="password" name="pass" placeholder="Contraseña" required>
+            <button type="submit">Ingresar</button>
+        </form>
+        <p class="err">__ERROR__</p>
+    </div>
+</body>
+
+</html>
