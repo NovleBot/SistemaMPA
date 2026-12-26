@@ -18,8 +18,8 @@ gc.enable()
 # ==============================================================================
 # 1. CONFIGURACIÓN DE RED Y CREDENCIALES
 # ==============================================================================
-SSID 		= ''
-PASSWORD 	= ''
+SSID 		= 'COY2.4'
+PASSWORD 	= 'Casanuevo1'
 WEB_USER 	= 'machine01'
 WEB_PASS 	= 'mch01'
 
