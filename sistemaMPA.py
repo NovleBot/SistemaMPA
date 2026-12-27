@@ -6,301 +6,269 @@
 # | $$\  $ | $$| $$      | $$  | $$         /$$  \ $$    | $$    /$$  \ $$   | $$   | $$      | $$\  $ | $$| #
 # | $$ \/  | $$| $$      | $$  | $$        |  $$$$$$/    | $$   |  $$$$$$/   | $$   | $$$$$$$$| $$ \/  | $$| #
 # |__/     |__/|__/      |__/  |__/         \______/     |__/    \______/    |__/   |________/|__/     |__/| #
-                                                                                                         
 
 from machine import I2C, Pin, ADC
 from imu import MPU6050
-import time, socket, network
-import json, math, gc
+import time, socket, network, sys, math, gc, json
+import urequests as requests
 
 gc.enable()
 
 # ==============================================================================
-# 1. CONFIGURACIÓN DE RED Y CREDENCIALES
+# 1. CONFIGURACIÓN DE RED, API Y TIMEOUT
 # ==============================================================================
-SSID 		= 'COY2.4'
-PASSWORD 	= 'Casanuevo1'
-WEB_USER 	= 'machine01'
-WEB_PASS 	= 'mch01'
+SSID            = 'COY2.4'
+PASSWORD        = 'Casanuevo1'
+API_ENDPOINT    = 'http://192.168.1'
+TIMEOUT_WIFI_S  = 15
+INTERVALO_MS    = 2000
 
 # ==============================================================================
-# 2. HARDWARE Y SENSORES
+# 2. HARDWARE: SENSORES E INTERFAZ PLC (24V -> 3.3V OPTOACOPLADA)
 # ==============================================================================
-i2c = I2C(0, scl=Pin(5), sda=Pin(4), freq=50000)
+i2c = I2C(0, scl=Pin(5), sda=Pin(4), freq=400000)
 imu = MPU6050(i2c)
 
-adc_sound = ADC(Pin(26))
-adc_current = ADC(Pin(27))
-adc_voltage = ADC(Pin(28))
+adc_termistor   = ADC(Pin(26))  # GP26: Termistor NTC 10k
+adc_sonometro   = ADC(Pin(27))  # GP27: Sonómetro analógico
+adc_transductor = ADC(Pin(28))  # GP28: Transductor Corriente / Voltaje
+mux_sel         = Pin(14, Pin.OUT, value=0) # GP14: 0 = Corriente, 1 = Voltaje
 
 pin_encoder = Pin(15, Pin.IN, Pin.PULL_UP)
-pulsos_encoder = 0
-PULSOS_POR_VUELTA = 20
+pulsos_enc  = 0
+PPR         = 20
 
-def contar_pulso(pin):
-    global pulsos_encoder
-    pulsos_encoder += 1
+def irq_encoder(pin):
+    global pulsos_enc
+    pulsos_enc += 1
 
-pin_encoder.irq(trigger=Pin.IRQ_RISING, handler=contar_pulso)
+pin_encoder.irq(trigger=Pin.IRQ_RISING, handler=irq_encoder)
+
+plc_in_run      = Pin(16, Pin.IN, Pin.PULL_DOWN)
+plc_in_falla    = Pin(17, Pin.IN, Pin.PULL_DOWN)
+plc_out_habil   = Pin(18, Pin.OUT, value=1)
+plc_out_alerta  = Pin(19, Pin.OUT, value=0)
 
 # ==============================================================================
-# 3. ESTADO E HISTORIAL COMPACTO EN RAM
+# 3. VARIABLES DE PROCESO Y LÍMITES (ISO 20816-3 GRUPO 4: 7 kW)
 # ==============================================================================
-estado = {
-    "activo": True, "ax": 0.0, "ay": 0.0, "az": 0.0, "v_rms": 0.0,
-    "temp": 0.0, "ruido": 0.0, "rpm": 0.0, "corriente": 0.0, "voltaje": 0.0,
-    "horas_trabajo": 0.0, "autonomia_est": 100.0, "zona_iso": "A",
-    "condicion_iso": "BUENO", "alertas": []
+datos = {
+    "activo": 1, "plc_run": 0, "plc_falla": 0,
+    "ax": 0.0, "ay": 0.0, "az": 0.0, "v_rms": 0.0,
+    "temp": 0.0, "ruido": 0.0, "rpm": 0.0,
+    "corr": 0.0, "volt": 0.0, "zona": "A"
 }
 
-LIMITES = {"v_rms_max": 2.8, "temp_max": 75.0, "ruido_max": 85.0, "corr_max": 15.0}
+vx, vy, vz = 0.0, 0.0, 0.0
+t_prev_ms  = time.ticks_ms()
+t_envio_ms = 0
 
-historial_datos = []
-MAX_MUESTRAS = 40
+def leer_termistor_c(raw_u16):
+    if raw_u16 <= 100 or raw_u16 >= 65400:
+        return 0.0
+    r_ntc = 10000.0 * (65535.0 / raw_u16 - 1.0)
+    inv_t = (1.0 / 298.15) + (1.0 / 3950.0) * math.log(r_ntc / 10000.0)
+    return (1.0 / inv_t) - 273.15
 
-vel_x, vel_y, vel_z = 0.0, 0.0, 0.0
-ultimo_tiempo_ms = time.ticks_ms()
-segundos_operacion = 0.0
+def capturar_datos():
+    global pulsos_enc, vx, vy, vz, t_prev_ms
 
-def leer_sensores():
-    global pulsos_encoder, vel_x, vel_y, vel_z, ultimo_tiempo_ms, segundos_operacion
-
-    ahora_ms = time.ticks_ms()
-    dt = time.ticks_diff(ahora_ms, ultimo_tiempo_ms) / 1000.0
+    ahora = time.ticks_ms()
+    dt = time.ticks_diff(ahora, t_prev_ms) / 1000.0
     if dt <= 0:
         dt = 0.5
-    ultimo_tiempo_ms = ahora_ms
+    t_prev_ms = ahora
 
-    if not estado["activo"]:
-        pulsos_encoder = 0
+    datos["plc_run"]   = plc_in_run.value()
+    datos["plc_falla"] = plc_in_falla.value()
+    plc_out_habil.value(datos["activo"])
+
+    if not datos["activo"]:
+        pulsos_enc = 0
         return
 
-    ax_g = imu.accel.x
-    ay_g = imu.accel.y
-    az_g = imu.accel.z - 1.0
+    ax = imu.accel.x
+    ay = imu.accel.y
+    az = imu.accel.z - 1.0
+    vx = 0.8 * (vx + ax * 9.81 * dt)
+    vy = 0.8 * (vy + ay * 9.81 * dt)
+    vz = 0.8 * (vz + az * 9.81 * dt)
+    v_rms = math.sqrt(vx*vx + vy*vy + vz*vz) * 1000.0
 
-    vel_x = 0.8 * (vel_x + (ax_g * 9.81) * dt)
-    vel_y = 0.8 * (vel_y + (ay_g * 9.81) * dt)
-    vel_z = 0.8 * (vel_z + (az_g * 9.81) * dt)
-    v_rms = math.sqrt(vel_x**2 + vel_y**2 + vel_z**2) * 1000.0
+    temp = leer_termistor_c(adc_termistor.read_u16())
+    ruido = 30.0 + (adc_sonometro.read_u16() / 65535.0) * 100.0
 
-    temp = imu.temperature
-    ruido_db = 30.0 + (adc_sound.read_u16() / 65535.0) * 100.0
-    corriente = (adc_current.read_u16() / 65535.0) * 30.0
-    voltaje = (adc_voltage.read_u16() / 65535.0) * 250.0
+    p = pulsos_enc
+    pulsos_enc = 0
+    rpm = (p / PPR) * (60.0 / dt)
 
-    pulsos = pulsos_encoder
-    pulsos_encoder = 0
-    rpm = (pulsos / PULSOS_POR_VUELTA) * (60.0 / dt)
+    mux_sel.value(0)
+    time.sleep_us(50)
+    corr = (adc_transductor.read_u16() / 65535.0) * 30.0
 
-    if rpm > 10 or corriente > 0.5:
-        segundos_operacion += dt
-    horas = segundos_operacion / 3600.0
-    autonomia = max(0.0, 100.0 - (horas / 2000.0) * 100.0)
+    mux_sel.value(1)
+    time.sleep_us(50)
+    volt = (adc_transductor.read_u16() / 65535.0) * 250.0
 
-    if v_rms <= 1.4:
-        zona, cond = "A", "BUENO (Operacion optima)"
-    elif v_rms <= 2.8:
-        zona, cond = "B", "SATISFACTORIO (Operacion continua)"
-    elif v_rms <= 4.5:
-        zona, cond = "C", "INSATISFACTORIO (Programar mantenimiento)"
-    else:
-        zona, cond = "D", "INACEPTABLE (Peligro - Detener)"
+    zona = "A" if v_rms <= 1.4 else ("B" if v_rms <= 2.8 else ("C" if v_rms <= 4.5 else "D"))
+    alerta = (v_rms > 2.8) or (temp > 75.0) or (ruido > 85.0) or (corr > 15.0)
+    plc_out_alerta.value(1 if alerta else 0)
 
-    alertas = []
-    if v_rms > LIMITES["v_rms_max"]:
-        alertas.append(f"Vibracion Zona {zona}: {v_rms:.2f} mm/s")
-    if temp > LIMITES["temp_max"]:
-        alertas.append(f"Temp alta: {temp:.1f} C")
-    if ruido_db > LIMITES["ruido_max"]:
-        alertas.append(f"Ruido alto: {ruido_db:.1f} dB")
-    if corriente > LIMITES["corr_max"]:
-        alertas.append(f"Sobrecorriente: {corriente:.2f} A")
-
-    estado["ax"] = round(ax_g, 3)
-    estado["ay"] = round(ay_g, 3)
-    estado["az"] = round(az_g, 3)
-    estado["v_rms"] = round(v_rms, 2)
-    estado["temp"] = round(temp, 1)
-    estado["ruido"] = round(ruido_db, 1)
-    estado["rpm"] = round(rpm, 1)
-    estado["corriente"] = round(corriente, 2)
-    estado["voltaje"] = round(voltaje, 1)
-    estado["horas_trabajo"] = round(horas, 3)
-    estado["autonomia_est"] = round(autonomia, 1)
-    estado["zona_iso"] = zona
-    estado["condicion_iso"] = cond
-    estado["alertas"] = alertas
-
-    t = time.localtime()
-    fh = f"{t[0]:04d}-{t[1]:02d}-{t[2]:02d} {t[3]:02d}:{t[4]:02d}:{t[5]:02d}"
-    historial_datos.append((
-        fh, estado["ax"], estado["ay"], estado["az"], estado["v_rms"],
-        estado["temp"], estado["ruido"], estado["rpm"], estado["corriente"], estado["voltaje"]
-    ))
-    if len(historial_datos) > MAX_MUESTRAS:
-        historial_datos.pop(0)
+    datos["ax"]    = round(ax, 3)
+    datos["ay"]    = round(ay, 3)
+    datos["az"]    = round(az, 3)
+    datos["v_rms"] = round(v_rms, 2)
+    datos["temp"]  = round(temp, 1)
+    datos["ruido"] = round(ruido, 1)
+    datos["rpm"]   = round(rpm, 1)
+    datos["corr"]  = round(corr, 2)
+    datos["volt"]  = round(volt, 1)
+    datos["zona"]  = zona
 
 # ==============================================================================
-# 4. FUNCIONES DE ENVÍO EN STREAMING (BAJO CONSUMO DE RAM)
+# 4. CONSOLA EN TIEMPO REAL Y ENVÍO A API / BASE DE DATOS
 # ==============================================================================
-def enviar_archivo(client, filename, reemplazar=None):
-    header = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-    client.send(header.encode('utf-8'))
-    with open(filename, "r") as f:
-        while True:
-            chunk = f.read(512)
-            if not chunk:
-                break
-            if reemplazar:
-                chunk = chunk.replace(reemplazar[0], reemplazar[1])
-            client.sendall(chunk.encode('utf-8'))
-    gc.collect()
+pausa_api_hasta = 0
 
-def enviar_csv_stream(client):
-    header = "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"datos_maquina_7kw.csv\"\r\nConnection: close\r\n\r\nFecha_Hora,Nombre_Variable,Valor,Sensor\n"
-    client.send(header.encode('utf-8'))
-    variables = (
-        ("Aceleracion_X_g", "Acelerometro_MPU6050"),
-        ("Aceleracion_Y_g", "Acelerometro_MPU6050"),
-        ("Aceleracion_Z_g", "Acelerometro_MPU6050"),
-        ("Velocidad_RMS_mms", "Acelerometro_MPU6050"),
-        ("Temperatura_C", "Termometro_MPU6050"),
-        ("Ruido_dB", "Sonometro_ADC26"),
-        ("Velocidad_RPM", "Encoder_GP15"),
-        ("Corriente_A", "Transductor_I_ADC27"),
-        ("Voltaje_V", "Transductor_V_ADC28")
+def transferir_y_mostrar():
+    global t_envio_ms, pausa_api_hasta
+    ahora = time.ticks_ms()
+    if time.ticks_diff(ahora, t_envio_ms) < INTERVALO_MS:
+        return
+    t_envio_ms = ahora
+
+    print(
+        "[TX] Act:", datos["activo"],
+        "PLC(Run:", datos["plc_run"], "Err:", datos["plc_falla"], ") |",
+        "Acc:", datos["ax"], datos["ay"], datos["az"],
+        "Vrms:", datos["v_rms"], "Zona:", datos["zona"], "|",
+        "T:", datos["temp"], "C Ruido:", datos["ruido"], "dB RPM:", datos["rpm"], "|",
+        "I:", datos["corr"], "A V:", datos["volt"], "V"
     )
-    for m in historial_datos:
-        fh = m[0]
-        for idx, item in enumerate(variables):
-            linea = f"{fh},{item[0]},{m[idx + 1]},{item[1]}\n"
-            client.sendall(linea.encode('utf-8'))
-    gc.collect()
 
-def enviar_reporte_stream(client):
-    t = time.localtime()
-    fecha = f"{t[0]:04d}-{t[1]:02d}-{t[2]:02d} {t[3]:02d}:{t[4]:02d}:{t[5]:02d}"
-    partes = [
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n",
-        "<!DOCTYPE html><html lang='es'><head><meta charset='UTF-8'><title>Reporte ISO 20816</title>",
-        "<style>body{font-family:Arial;margin:30px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#eee}</style></head>",
-        "<body onload='window.print()'><h2>Reporte Condicion Maquina Rotatoria 7 kW (ISO 20816-3)</h2>",
-        f"<p><b>Fecha:</b> {fecha} | <b>Zona ISO:</b> ZONA {estado['zona_iso']} - {estado['condicion_iso']}</p>",
-        f"<p><b>Velocidad Vibratoria RMS:</b> {estado['v_rms']} mm/s</p>",
-        "<table><tr><th>Variable</th><th>Valor</th><th>Sensor</th><th>Limite</th></tr>",
-        f"<tr><td>Aceleracion X,Y,Z</td><td>{estado['ax']}g, {estado['ay']}g, {estado['az']}g</td><td>MPU6050</td><td>-</td></tr>",
-        f"<tr><td>Temperatura</td><td>{estado['temp']} C</td><td>Termometro MPU6050</td><td>{LIMITES['temp_max']} C</td></tr>",
-        f"<tr><td>Ruido</td><td>{estado['ruido']} dB</td><td>Sonometro ADC26</td><td>{LIMITES['ruido_max']} dB</td></tr>",
-        f"<tr><td>Velocidad</td><td>{estado['rpm']} RPM</td><td>Encoder GP15</td><td>-</td></tr>",
-        f"<tr><td>Autonomia / Horas</td><td>{estado['autonomia_est']}% ({estado['horas_trabajo']} h)</td><td>Encoder/Timer</td><td>2000 h</td></tr>",
-        f"<tr><td>Corriente / Voltaje</td><td>{estado['corriente']} A / {estado['voltaje']} V</td><td>Transductores ADC</td><td>{LIMITES['corr_max']} A</td></tr>",
-        "</table></body></html>"
-    ]
-    for p in partes:
-        client.sendall(p.encode('utf-8'))
-    gc.collect()
+    if not datos["activo"] or time.ticks_diff(pausa_api_hasta, ahora) > 0:
+        return
 
-def enviar_json(client, obj):
-    payload = json.dumps(obj)
-    header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
-    client.send(header.encode('utf-8'))
-    client.sendall(payload.encode('utf-8'))
-    gc.collect()
+    try:
+        res = requests.post(
+            API_ENDPOINT,
+            data=json.dumps(datos),
+            headers={"Content-Type": "application/json"},
+            timeout=0.8
+        )
+        print("[API] HTTP:", res.status_code)
+        res.close()
+    except Exception as e:
+        print("[API] Sin conexion (reintentando en 10s):", e)
+        pausa_api_hasta = time.ticks_add(ahora, 10000)
+    finally:
+        gc.collect()
+
 
 # ==============================================================================
-# 5. CONEXIÓN WIFI Y SERVIDOR
+# 5. INTERFAZ WEB ULTRALIGERA (SIN BACKTICKS PARA EVITAR SYNTAXERROR)
 # ==============================================================================
-def connect():
+HTML_MIN = (
+    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>MPA-SYSTEM 7kW</title>"
+    "<style>body{font-family:monospace;background:#111;color:#eee;padding:15px}"
+    "button{padding:12px 20px;font-size:16px;font-weight:bold;border:none;border-radius:5px;cursor:pointer;color:#fff}"
+    ".on{background:#16a34a}.off{background:#dc2626}"
+    "pre{background:#222;padding:12px;border-radius:6px;font-size:14px}</style></head>"
+    "<body><h3>MPA-SYSTEM | Telemetria Tiempo Real</h3>"
+    "<button id='b' class='on' onclick=\"fetch('/toggle').then(u)\">ENCENDIDO</button>"
+    "<pre id='p'>Cargando...</pre>"
+    "<script>function u(){fetch('/d').then(function(r){return r.json()}).then(function(d){"
+    "var b=document.getElementById('b');"
+    "b.textContent=d.activo?'SISTEMA: ENCENDIDO (Apagar)':'SISTEMA: APAGADO (Encender)';"
+    "b.className=d.activo?'on':'off';"
+    "document.getElementById('p').textContent="
+    "'Estado PLC   : RUN='+d.plc_run+' | FALLA='+d.plc_falla+'\\n'+"
+    "'Aceleracion  : X='+d.ax+'g  Y='+d.ay+'g  Z='+d.az+'g\\n'+"
+    "'Vibracion ISO: '+d.v_rms+' mm/s (Zona '+d.zona+')\\n'+"
+    "'Termistor    : '+d.temp+' C\\n'+"
+    "'Sonometro    : '+d.ruido+' dB\\n'+"
+    "'Encoder      : '+d.rpm+' RPM\\n'+"
+    "'Transductor  : '+d.corr+' A | '+d.volt+' V';"
+    "})}setInterval(u,1000);u();</script></body></html>"
+)
+
+# ==============================================================================
+# 6. CONEXIÓN WIFI (DETIENE EL PROCESO SI NO CONECTA EN 15 SEGUNDOS)
+# ==============================================================================
+def conectar_wifi():
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
     wlan.connect(SSID, PASSWORD)
+    inicio = time.ticks_ms()
+
     while not wlan.isconnected():
-        print('Conectando a WiFi...')
-        time.sleep(1)
+        transcurrido = time.ticks_diff(time.ticks_ms(), inicio) / 1000.0
+        if transcurrido >= TIMEOUT_WIFI_S:
+            print("[ERROR] Timeout de 15s alcanzado. Deteniendo proceso.")
+            wlan.active(False)
+            sys.exit(1)
+        print("Conectando WiFi...", round(transcurrido, 1), "s /", TIMEOUT_WIFI_S, "s")
+        time.sleep(0.5)
+
     ip = wlan.ifconfig()[0]
-    print(f'Conectado en http://{ip}')
+    print("[OK] Conectado en http://" + ip)
     return ip
 
-def open_socket(ip):
-    connection = socket.socket()
-    connection.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    connection.bind((ip, 80))
-    connection.listen(2)
-    connection.settimeout(0.5)
-    return connection
+def iniciar_servidor(ip):
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('0.0.0.0', 80))
+    srv.listen(3)
+    srv.settimeout(0.1)
+    print("[WEB] Servidor listo en http://" + ip)
 
-def serve(connection):
     while True:
-        leer_sensores()
+        capturar_datos()
+        transferir_y_mostrar()
         gc.collect()
 
         try:
-            client, _ = connection.accept()
+            cl, addr = srv.accept()
         except OSError:
             continue
 
         try:
-            client.settimeout(1.0)
-            req_bytes = client.recv(512)
-            if not req_bytes:
-                client.close()
+            cl.settimeout(1.5)
+            req = cl.recv(512).decode('utf-8', 'ignore')
+            if not req:
+                cl.close()
                 continue
 
-            request = req_bytes.decode('utf-8', 'ignore')
-            if request.startswith("POST") and "\r\n\r\n" in request:
-                if not request.split("\r\n\r\n", 1)[1]:
-                    time.sleep(0.05)
-                    try:
-                        request += client.recv(256).decode('utf-8', 'ignore')
-                    except OSError:
-                        pass
+            linea = req.split('\r\n')[0]
+            partes = linea.split(' ')
+            ruta = partes[1] if len(partes) > 1 else '/'
 
-            primera_linea = request.split('\r\n')[0]
-            partes = primera_linea.split(' ')
-            if len(partes) < 2:
-                client.close()
-                continue
-            metodo, ruta = partes[0], partes[1]
-
-            autenticado = ("session=ok" in request)
-
-            if metodo == "POST" and ruta == "/login":
-                cuerpo = request.split('\r\n\r\n')[-1]
-                if f"user={WEB_USER}" in cuerpo and f"pass={WEB_PASS}" in cuerpo:
-                    resp = "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: session=ok; Path=/\r\nConnection: close\r\n\r\n"
-                    client.send(resp.encode('utf-8'))
-                else:
-                    enviar_archivo(client, "login.html", ("__ERROR__", "Credenciales incorrectas"))
-
-            elif not autenticado:
-                enviar_archivo(client, "login.html", ("__ERROR__", ""))
-
-            elif ruta == "/data":
-                enviar_json(client, estado)
-
-            elif ruta == "/toggle":
-                estado["activo"] = not estado["activo"]
-                enviar_json(client, {"activo": estado["activo"]})
-
-            elif ruta == "/reporte":
-                enviar_reporte_stream(client)
-
-            elif ruta == "/csv":
-                enviar_csv_stream(client)
-
+            if ruta == '/d':
+                body = json.dumps(datos)
+                cl.send(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+                cl.sendall(body.encode('utf-8'))
+            elif ruta == '/toggle':
+                datos["activo"] = 0 if datos["activo"] else 1
+                plc_out_habil.value(datos["activo"])
+                cl.send(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":1}")
+            elif ruta == '/favicon.ico':
+                cl.send(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
             else:
-                enviar_archivo(client, "dashboard.html")
-
+                cl.send(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n")
+                cl.sendall(HTML_MIN.encode('utf-8'))
         except Exception as e:
-            print("Error atendiendo cliente:", e)
+            print("[WEB] Error:", e)
         finally:
-            client.close()
+            cl.close()
             gc.collect()
 
+
 try:
-    ip = connect()
-    connection = open_socket(ip)
-    serve(connection)
+    ip_local = conectar_wifi()
+    iniciar_servidor(ip_local)
 except KeyboardInterrupt:
-    print("Servidor detenido")
+    plc_out_habil.value(0)
+    print("Proceso detenido manualmente.")
+
