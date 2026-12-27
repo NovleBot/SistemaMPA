@@ -17,8 +17,8 @@ gc.enable()
 # ==============================================================================
 # 1. CONFIGURACIÓN DE RED, API Y TIMEOUT
 # ==============================================================================
-SSID            = 'COY2.4'
-PASSWORD        = 'Casanuevo1'
+SSID            = ''
+PASSWORD        = ''
 API_ENDPOINT    = 'http://192.168.1'
 TIMEOUT_WIFI_S  = 15
 INTERVALO_MS    = 2000
